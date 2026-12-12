@@ -222,26 +222,32 @@ impl App {
         if let Dialog::ManualLyrics(d) = &mut dialog {
             // It's for the song that was playing when it opened: another song playing now
             // closes it, so nothing found or imported lands on the wrong song.
-            let mut done = self.playing_id() != Some(d.video_id.as_str());
-            let id = egui::Id::unique(("lyrics-search-window", d.video_id.as_str()));
-            let mut open = true;
-            let window = egui::Window::new(crate::tr!("dialog-lyrics-title"))
-                .id(id)
-                .fixed_size(egui::vec2(440.0_f32.min(ctx.content_rect().width() - 48.0), (ctx.content_rect().height() - 120.0).clamp(360.0, 620.0)))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    egui::Frame::new().inner_margin(egui::Margin { left: 22, right: 22, top: 6, bottom: 18 }).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                        done = self.manual_lyrics_dialog(ui, d, accent);
+            let song_changed = self.playing_id() != Some(d.video_id.as_str());
+            let (mut body_done, mut closed) = (false, false);
+            // Not drawn once another song plays, so nothing is searched or saved for it.
+            if !song_changed {
+                let id = egui::Id::unique(("lyrics-search-window", d.video_id.as_str()));
+                let mut open = true;
+                let size = egui::vec2(440.0_f32.min(ctx.content_rect().width() - 48.0), (ctx.content_rect().height() - 120.0).clamp(360.0, 620.0));
+                let window = egui::Window::new(crate::tr!("dialog-lyrics-title"))
+                    .id(id)
+                    .fixed_size(size)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        egui::Frame::new().inner_margin(egui::Margin { left: 22, right: 22, top: 6, bottom: 18 }).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                            // The window sizes to what it holds: a set height, so the
+                            // results list below the buttons has the rest of it.
+                            ui.set_height(size.y - 24.0);
+                            body_done = self.manual_lyrics_dialog(ui, d, accent);
+                        });
                     });
-                });
-            if window.is_none() || !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                done = true;
+                closed = window.is_none() || !open || ctx.input(|i| i.key_pressed(egui::Key::Escape));
             }
-            if !done {
+            if lyrics_search_stays(song_changed, body_done, closed) {
                 self.dialog = Some(dialog);
             }
             return;
@@ -442,7 +448,8 @@ impl App {
         let dur_w = 112.0_f32.min((total_w - gap) * 0.35);
         let alb_w = (total_w - gap - dur_w).max(120.0);
         let (mut r_album, mut r_dur) = (None, None);
-        ui.horizontal(|ui| {
+        // Top-aligned, so both fields' labels and boxes line up.
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             ui.allocate_ui_with_layout(egui::vec2(alb_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                 r_album = Some(text_field(ui, crate::tr!("dialog-lyrics-field-album"), &mut d.album, false, crate::tr!("dialog-lyrics-hint-album")));
@@ -824,10 +831,18 @@ pub(super) fn duplicates_body(playlist: &str, duplicates: &[String]) -> String {
 
 /// Cancel, an optional middle pill and a primary button, right-aligned:
 /// (primary clicked, middle clicked, cancel clicked).
+/// Whether the lyrics search stays open: not once another song plays, its body is done
+/// (a result picked, Cancel) or the window was closed, whichever the others say.
+fn lyrics_search_stays(song_changed: bool, body_done: bool, closed: bool) -> bool {
+    !(song_changed || body_done || closed)
+}
+
 fn dialog_buttons(ui: &mut Ui, primary: &str, middle: Option<&str>, enabled: bool, accent: Color32) -> (bool, bool, bool) {
     use egui::{Sense, vec2};
     let (mut ok, mut middle_clicked, mut cancel) = (false, false, false);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    // Just the buttons' height: in a window with room below, a layout given all of it
+    // would center the row in that room.
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let fg = theme::on_fill(accent);
         let g = ui.painter().layout_no_wrap(primary.to_owned(), theme::semibold(14.0), fg);
@@ -1363,7 +1378,17 @@ fn draw_album_cover(ctx: &egui::Context, thumbs: &[crate::model::Thumb], now: f6
 mod tests {
     use std::collections::HashSet;
 
-    use super::{Dialog, DoneAdds, DownloadConfirmation, DownloadConfirmations, IMPORT_LIMIT, Membership, Target, Tick, Ticks, Track, forget_account, read_import_file};
+    use super::{Dialog, DoneAdds, DownloadConfirmation, DownloadConfirmations, IMPORT_LIMIT, Membership, Target, Tick, Ticks, Track, forget_account, lyrics_search_stays, read_import_file};
+
+    /// Another song playing closes the lyrics search, even when its body (drawn or not)
+    /// has nothing to say.
+    #[test]
+    fn a_song_change_closes_the_lyrics_search() {
+        assert!(lyrics_search_stays(false, false, false));
+        assert!(!lyrics_search_stays(true, false, false));
+        assert!(!lyrics_search_stays(false, true, false));
+        assert!(!lyrics_search_stays(false, false, true));
+    }
 
     fn songs(ids: &[&str]) -> Vec<Track> {
         ids.iter().map(|id| Track { id: (*id).to_owned(), ..Default::default() }).collect()

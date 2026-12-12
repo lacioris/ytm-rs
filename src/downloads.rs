@@ -976,25 +976,30 @@ fn save_locked(audio: &Path, file: &Path, video_id: &str, set: &LyricsSet, chose
 }
 
 /// A downloaded song's custom lyrics were cleared: it keeps the automatic `set` instead,
-/// and when there are none (or the look failed), the custom lyrics it was saved and
-/// tagged with go, its other tags staying. Nothing when `keep` (asked once it's this
+/// and when the look finished and found none, the custom lyrics it was saved and tagged
+/// with go, its other tags staying. A look that failed part way (`incomplete`) and found
+/// nothing leaves the file and tag alone. Nothing when `keep` (asked once it's this
 /// write's turn) no longer wants it, as when custom lyrics were saved again meanwhile.
-pub fn reset_lyrics(video_id: &str, set: &LyricsSet, keep: impl FnOnce() -> bool) {
-    let (Some(audio), Some(file)) = (path(video_id), lyrics_file(video_id)) else { return };
-    reset_files(&audio, &file, video_id, set, chosen_source, keep);
+/// The saved lyrics that couldn't be removed are an error.
+pub fn reset_lyrics(video_id: &str, set: &LyricsSet, keep: impl FnOnce() -> bool) -> std::io::Result<()> {
+    let (Some(audio), Some(file)) = (path(video_id), lyrics_file(video_id)) else { return Ok(()) };
+    reset_files(&audio, &file, video_id, set, chosen_source, keep)
 }
 
-fn reset_files(audio: &Path, file: &Path, video_id: &str, set: &LyricsSet, chosen: impl Fn(&str, &LyricsSet) -> Option<Provider>, keep: impl FnOnce() -> bool) {
+fn reset_files(audio: &Path, file: &Path, video_id: &str, set: &LyricsSet, chosen: impl Fn(&str, &LyricsSet) -> Option<Provider>, keep: impl FnOnce() -> bool) -> std::io::Result<()> {
     let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     if !keep() {
-        return;
+        return Ok(());
     }
     if !set.sources.is_empty() {
         save_locked(audio, file, video_id, set, chosen);
-        return;
+        return Ok(());
+    }
+    if set.incomplete {
+        return Ok(());
     }
     match std::fs::remove_file(file) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => log::warn!("couldn't remove the lyrics of {video_id}: {e}"),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
     if audio.extension().is_some_and(|e| e == "m4a" || e == "opus")
@@ -1002,6 +1007,7 @@ fn reset_files(audio: &Path, file: &Path, video_id: &str, set: &LyricsSet, chose
     {
         log::warn!("couldn't clear the lyrics tag of {}: {e:#}", audio.display());
     }
+    Ok(())
 }
 
 /// A downloaded song with custom lyrics keeps those: saved and tagged when what it has
@@ -2090,21 +2096,39 @@ mod tests {
         let tagged = read_tags(&audio).unwrap().lyrics;
         assert!(tagged.as_deref().is_some_and(|l| l.contains("mine")), "{tagged:?}");
 
+        // A look that failed part way and found nothing leaves them, file and tag.
+        let failed = LyricsSet { incomplete: true, ..Default::default() };
+        reset_files(&audio, &file, "o", &failed, local, || true).unwrap();
+        assert_eq!(read_saved(&file).unwrap().set.sources[0].lines[0].text, "mine");
+        assert!(read_tags(&audio).unwrap().lyrics.is_some_and(|l| l.contains("mine")));
+
         // A reset that a newer save came before leaves them.
-        reset_files(&audio, &file, "o", &LyricsSet::default(), local, || false);
+        reset_files(&audio, &file, "o", &LyricsSet::default(), local, || false).unwrap();
         assert!(file.is_file());
 
         // Reset with nobody having lyrics: the saved ones go, the tag goes, the title stays.
-        reset_files(&audio, &file, "o", &LyricsSet::default(), local, || true);
+        reset_files(&audio, &file, "o", &LyricsSet::default(), local, || true).unwrap();
         assert!(!file.exists());
         let tags = read_tags(&audio).unwrap();
         assert_eq!((tags.lyrics, tags.title.as_deref()), (None, Some("Song")));
         // Again, with nothing left to remove: fine.
-        reset_files(&audio, &file, "o", &LyricsSet::default(), local, || true);
+        reset_files(&audio, &file, "o", &LyricsSet::default(), local, || true).unwrap();
 
         // Custom lyrics cleared meanwhile aren't put back.
         keep_custom_files(&audio, &file, "o", local, || None);
         assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_lyrics_that_cant_be_removed_fail_the_reset() {
+        let dir = std::env::temp_dir().join(format!("ytm-rs-lyrics-reset-error-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A folder where the lyrics file should be: removing it as a file fails.
+        let (audio, file) = (dir.join("song.mp3"), dir.join("lyrics").join("o.json"));
+        std::fs::create_dir_all(file.join("inside")).unwrap();
+        let none = |_: &str, _: &LyricsSet| None;
+        assert!(reset_files(&audio, &file, "o", &LyricsSet::default(), none, || true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

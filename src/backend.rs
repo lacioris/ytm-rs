@@ -273,6 +273,11 @@ fn newest_edit(edits: &mut Option<HashMap<String, u64>>, video_id: &str, edit: u
     true
 }
 
+/// `video_id`'s newest lyrics edit (save or reset), to tell later whether one came since.
+fn lyrics_edit_now(edits: &Option<HashMap<String, u64>>, video_id: &str) -> Option<u64> {
+    edits.as_ref().and_then(|e| e.get(video_id)).copied()
+}
+
 /// What a link is looked up for.
 #[derive(Clone, Copy, PartialEq)]
 pub enum LinkUse {
@@ -1802,13 +1807,20 @@ impl Backend {
                         Ok(true) => {
                             let set = self.fetch_lyrics(&track).await;
                             let (store, id, keep) = (self.lyrics.clone(), track.id.clone(), set.clone());
-                            let _ = tokio::task::spawn_blocking(move || {
+                            let reset = tokio::task::spawn_blocking(move || {
                                 let edits = lyrics_edits();
-                                if edits.as_ref().and_then(|e| e.get(&id)) == Some(&edit) {
-                                    crate::downloads::reset_lyrics(&id, &keep, || !store.has_custom(&id));
+                                if lyrics_edit_now(&edits, &id) == Some(edit) {
+                                    crate::downloads::reset_lyrics(&id, &keep, || !store.has_custom(&id))
+                                } else {
+                                    Ok(())
                                 }
                             })
-                            .await;
+                            .await
+                            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+                            if let Err(e) = reset {
+                                log::warn!("couldn't remove the downloaded lyrics of {}: {e}", track.id);
+                                let _ = self.tx.send(Resp::Error(crate::tr!("toast-lyrics-reset-failed").to_owned()));
+                            }
                             Resp::Lyrics { video_id: track.id, lyrics: set, custom: false, edit }
                         }
                     }
@@ -2512,12 +2524,20 @@ impl Backend {
         };
         let video_id = t.id.clone();
         let (this, t) = (self.clone(), t.clone());
+        // A save or reset after the look started wins over what it finds.
+        let started = lyrics_edit_now(&lyrics_edits(), &t.id);
         let fresh = tokio::spawn(async move {
             let set = this.fetch_lyrics(&t).await;
             let keep = set.clone();
             let store = this.lyrics.clone();
             // Custom lyrics saved meanwhile stay: checked once it's this write's turn.
-            let _ = tokio::task::spawn_blocking(move || crate::downloads::save_lyrics_if(&t.id, &keep, || !store.has_custom(&t.id))).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let edits = lyrics_edits();
+                if lyrics_edit_now(&edits, &t.id) == started {
+                    crate::downloads::save_lyrics_if(&t.id, &keep, || !store.has_custom(&t.id));
+                }
+            })
+            .await;
             set
         });
         let set = match saved {
@@ -4056,6 +4076,31 @@ mod saved_lyrics_tests {
         // Still saved (and shown offline), but a fresh look fills in what the source missed.
         let partial = LyricsSet { incomplete: true, ..set(Provider::LrclibSynced, None) };
         assert!(!saved_lyrics_current(&partial, Some(DAY), false));
+    }
+}
+
+#[cfg(test)]
+mod lyrics_edit_tests {
+    use super::*;
+
+    /// A background look started before a reset (or save) doesn't write after it.
+    #[test]
+    fn a_look_started_before_a_newer_edit_is_stale() {
+        let mut edits = None;
+        // A look starts with no edits yet, and finishes with none: it writes.
+        let started = lyrics_edit_now(&edits, "v");
+        assert_eq!(lyrics_edit_now(&edits, "v"), started);
+        // Custom lyrics saved (1) and then cleared (2) while it looked: it doesn't.
+        assert!(newest_edit(&mut edits, "v", 1));
+        assert!(newest_edit(&mut edits, "v", 2));
+        assert_ne!(lyrics_edit_now(&edits, "v"), started);
+        // A look started after the reset writes, and another song's edits don't count.
+        let started = lyrics_edit_now(&edits, "v");
+        assert!(newest_edit(&mut edits, "w", 3));
+        assert_eq!(lyrics_edit_now(&edits, "v"), started);
+        // An older edit arriving late changes nothing.
+        assert!(!newest_edit(&mut edits, "v", 1));
+        assert_eq!(lyrics_edit_now(&edits, "v"), started);
     }
 }
 
