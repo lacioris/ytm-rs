@@ -806,7 +806,8 @@ impl App {
         match self.lyrics_ask.poll(now, seen) {
             super::lyrics_ask::Due::Now(track) => {
                 log::debug!("lyrics: asking for {} (on screen: {}, playing: {})", track.id, seen.on_screen, seen.playing);
-                self.backend.request(Req::Lyrics(track));
+                let edit = self.lyric_edits.of(&track.id);
+                self.backend.request(Req::Lyrics { track, edit });
             }
             super::lyrics_ask::Due::After(wait) => ctx.request_repaint_after(wait),
             super::lyrics_ask::Due::Wait => {}
@@ -817,7 +818,8 @@ impl App {
     /// switched on): it isn't asked for a second time when it's due or wanted again.
     pub(super) fn ask_lyrics_now(&mut self, track: Track) {
         self.lyrics_ask.asked_elsewhere(&track.id, std::time::Instant::now());
-        self.backend.request(Req::Lyrics(track));
+        let edit = self.lyric_edits.of(&track.id);
+        self.backend.request(Req::Lyrics { track, edit });
     }
 
     /// Keep the queue topped up so autoplay never stalls at the end; a playlist still

@@ -416,7 +416,8 @@ pub fn parse_duration_input(input: &str) -> Option<u32> {
         }
         _ => return None,
     };
-    (total > 0).then_some(total)
+    // No song is longer than a day, and the milliseconds of one stay in range.
+    (1..=86_400).contains(&total).then_some(total)
 }
 
 /// Lyrics as LRC, a `[mm:ss.xx]` line each, for players that read timed lyrics from a
@@ -663,8 +664,8 @@ impl Client {
         self.disk.save_custom(video_id, set)
     }
 
-    pub fn clear_custom(&self, video_id: &str) {
-        self.disk.clear_custom(video_id);
+    pub fn clear_custom(&self, video_id: &str) -> std::io::Result<()> {
+        self.disk.clear_custom(video_id)
     }
 
     /// Manually search lyrics providers using user-supplied metadata without reading or
@@ -1396,7 +1397,7 @@ fn from_lrclib(hits: &[Value], dur_ms: i32) -> Vec<Lyrics> {
 
 fn from_lrclib_manual(hits: &[Value], duration: Option<u32>) -> Vec<Lyrics> {
     if let Some(d) = duration.filter(|d| *d > 0) {
-        return from_lrclib(hits, d as i32 * 1000);
+        return from_lrclib(hits, d.min(86_400) as i32 * 1000);
     }
     let text = |h: &Value, k: &str| h[k].as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned);
     let Some(best) = hits
@@ -1833,11 +1834,13 @@ pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
         }
     }
     if let Some(off) = meta.get("offset") {
+        // A cast that saturates and a subtraction that does: a file's offset can be any
+        // number, and an absurd one mustn't overflow.
         let off = (off.trim().parse::<f64>().unwrap_or(0.0) * 1000.0) as i32;
         for a in &mut lines {
-            a.start -= off;
+            a.start = a.start.saturating_sub(off);
             for p in &mut a.parts {
-                p.start -= off;
+                p.start = p.start.saturating_sub(off);
             }
         }
     }
@@ -3080,6 +3083,22 @@ Two");
         assert_eq!(parse_duration_input("3:99"), None);
         assert_eq!(parse_duration_input("1:60:00"), None);
         assert_eq!(parse_duration_input("-5"), None);
+        // Up to a day; past it is a typo, and its milliseconds wouldn't fit.
+        assert_eq!(parse_duration_input("24:00:00"), Some(86_400));
+        assert_eq!(parse_duration_input("24:00:01"), None);
+        assert_eq!(parse_duration_input("4294967295"), None);
+    }
+
+    #[test]
+    fn an_absurd_lrc_offset_saturates_instead_of_overflowing() {
+        for off in ["+99999999999", "-99999999999", "1e300", "-inf"] {
+            let l = parse_lrc(&format!("[offset:{off}]\n[00:01.00]<00:01.00>one <00:01.50>two\n[00:05.00]three"), 10_000);
+            assert_eq!(l.len(), 2, "{off}");
+        }
+        let early = parse_lrc("[offset:+99999999999]\n[00:01.00]one", 10_000);
+        assert_eq!(early[0].start, 1000 - i32::MAX);
+        let late = parse_lrc("[offset:-99999999999]\n[00:01.00]one", 10_000);
+        assert_eq!(late[0].start, i32::MAX);
     }
 
     #[test]

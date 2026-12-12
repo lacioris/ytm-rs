@@ -453,12 +453,11 @@ impl App {
                     _ => crate::tr!("status-upload-partial", count = done, details = failed.join(", ")),
                 });
             }
-            Resp::Lyrics { video_id, lyrics, custom } => {
+            Resp::Lyrics { video_id, lyrics, custom, edit } => {
                 self.lyrics_ask.got(&video_id);
-                // An automatic look already in flight when custom lyrics were saved comes
-                // back without them: it must not replace what the user picked.
-                let superseded = !custom && self.lyrics_custom && self.lyrics.as_ref().is_some_and(|(id, _)| *id == video_id);
-                if self.playing_id() == Some(video_id.as_str()) && !superseded {
+                // A look already on its way when custom lyrics were saved or reset comes
+                // back from before: it must not replace what the user picked or reset.
+                if self.playing_id() == Some(video_id.as_str()) && self.lyric_edits.current(&video_id, edit) {
                     let available = self.lyric_prefs.available(&lyrics);
                     let shown = self.lyric_prefs.choose(&video_id, &lyrics);
                     let missing: Vec<&str> = self.lyric_prefs.order.iter().filter(|(p, on)| *on && !available.contains(p)).map(|(p, _)| p.key()).collect();
@@ -483,7 +482,11 @@ impl App {
                     d.results = Some(results);
                 }
             }
-            Resp::CustomLyricsSaved { video_id, lyrics } => {
+            Resp::CustomLyricsSaved { video_id, lyrics, edit } => {
+                // A reset or save made after this one stands.
+                if !self.lyric_edits.current(&video_id, edit) {
+                    return;
+                }
                 if self.playing_id() == Some(video_id.as_str()) {
                     self.lyrics = Some((video_id, lyrics));
                     self.lyrics_custom = true;

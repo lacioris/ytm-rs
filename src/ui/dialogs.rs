@@ -23,9 +23,9 @@ pub(super) struct ManualLyrics {
     pub(super) generation: u64,
     pub(super) results: Option<Result<crate::lyrics::LyricsSet, String>>,
     pub(super) import_error: Option<String>,
-    /// The import picker and the file's text run on their own thread; this is where it
-    /// hands back the lyrics text, or why it couldn't.
-    pub(super) picked_import: std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>,
+    /// The import picker, reading the file and parsing it run on their own thread; this is
+    /// where it hands back the lyrics, or why it couldn't.
+    pub(super) picked_import: std::sync::Arc<std::sync::Mutex<Option<Result<crate::lyrics::Lyrics, String>>>>,
 }
 
 /// The most a lyrics file may be: a `.lrc` is a few KiB, and the picker shouldn't read
@@ -35,26 +35,41 @@ const IMPORT_LIMIT: u64 = 2 * 1024 * 1024;
 /// Read a picked lyrics file off the UI thread: its size, its encoding (UTF-8 with or
 /// without a BOM, or UTF-16 by its BOM), and a message that says which part went wrong.
 fn read_import_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
     let io = |e: std::io::Error| crate::tr!("dialog-lyrics-import-failed", error = e.to_string());
-    let size = std::fs::metadata(path).map(|m| m.len()).map_err(io)?;
-    if size > IMPORT_LIMIT {
+    // Read no more than one byte past the limit, whatever size the file says it is (it can
+    // grow while it's read, or be something that has no size).
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).and_then(|f| f.take(IMPORT_LIMIT + 1).read_to_end(&mut bytes)).map_err(io)?;
+    if bytes.len() as u64 > IMPORT_LIMIT {
         return Err(crate::tr!("dialog-lyrics-import-too-large", limit = (IMPORT_LIMIT / 1024 / 1024).to_string()));
     }
-    let bytes = std::fs::read(path).map_err(io)?;
+    let not_text = || crate::tr!("dialog-lyrics-import-not-utf8").to_owned();
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return Ok(utf16(rest, true));
+        return utf16(rest, true).ok_or_else(not_text);
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        return Ok(utf16(rest, false));
+        return utf16(rest, false).ok_or_else(not_text);
     }
-    String::from_utf8(bytes.to_vec()).map_err(|_| crate::tr!("dialog-lyrics-import-not-utf8").to_owned())
+    String::from_utf8(bytes.to_vec()).map_err(|_| not_text())
 }
 
-/// A UTF-16 file's text, little or big endian, by its BOM.
-fn utf16(bytes: &[u8], le: bool) -> String {
-    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| if le { u16::from_le_bytes(*c) } else { u16::from_be_bytes(*c) }).collect();
-    String::from_utf16_lossy(&units)
+/// A UTF-16 file's text, little or big endian, by its BOM. None when it isn't whole
+/// UTF-16: an odd byte left over, or a half of a pair on its own.
+fn utf16(bytes: &[u8], le: bool) -> Option<String> {
+    let (units, rest) = bytes.as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    let units: Vec<u16> = units.iter().map(|c| if le { u16::from_le_bytes(*c) } else { u16::from_be_bytes(*c) }).collect();
+    String::from_utf16(&units).ok()
+}
+
+/// A picked lyrics file read and parsed (off the UI thread), for a song `song_ms` long.
+fn import_lyrics(path: &std::path::Path, song_ms: i32) -> Result<crate::lyrics::Lyrics, String> {
+    let text = read_import_file(path)?;
+    crate::lyrics::from_local_file(&text, song_ms).ok_or_else(|| crate::tr!("dialog-lyrics-import-empty").to_owned())
 }
 
 /// A large download asked about before it starts, even while another dialog is open.
@@ -205,7 +220,9 @@ impl App {
         // height as results arrive, and a modal sized from its content once clips whatever
         // grows past that. A window keeps the room the same, so the list can fill it.
         if let Dialog::ManualLyrics(d) = &mut dialog {
-            let mut done = false;
+            // It's for the song that was playing when it opened: another song playing now
+            // closes it, so nothing found or imported lands on the wrong song.
+            let mut done = self.playing_id() != Some(d.video_id.as_str());
             let id = egui::Id::unique(("lyrics-search-window", d.video_id.as_str()));
             let mut open = true;
             let window = egui::Window::new(crate::tr!("dialog-lyrics-title"))
@@ -470,26 +487,27 @@ impl App {
         }
         if import_clicked {
             d.import_error = None;
-            let (slot, ctx) = (d.picked_import.clone(), ui.ctx().clone());
+            let (slot, ctx, song_ms) = (d.picked_import.clone(), ui.ctx().clone(), d.track_duration_ms);
             std::thread::spawn(move || {
                 let path = super::picking(|| {
-                    rfd::FileDialog::new().set_title(crate::tr!("dialog-lyrics-import")).add_filter("Lyrics", &["lrc", "txt"]).pick_file()
+                    rfd::FileDialog::new()
+                        .set_title(crate::tr!("dialog-lyrics-import"))
+                        .add_filter(crate::tr!("dialog-lyrics-file-filter"), &["lrc", "txt"])
+                        .pick_file()
                 });
                 if let Some(path) = path {
-                    *slot.lock().unwrap() = Some(read_import_file(&path));
+                    *slot.lock().unwrap() = Some(import_lyrics(&path, song_ms));
                     ctx.request_repaint();
                 }
             });
         }
         if let Some(picked) = d.picked_import.lock().unwrap().take() {
             match picked {
-                Ok(text) => match crate::lyrics::from_local_file(&text, d.track_duration_ms) {
-                    Some(parsed) => {
-                        self.backend.request(Req::SaveCustomLyrics { video_id: d.video_id.clone(), lyrics: parsed });
-                        return true;
-                    }
-                    None => d.import_error = Some(crate::tr!("dialog-lyrics-import-empty").to_owned()),
-                },
+                Ok(lyrics) => {
+                    let edit = self.lyric_edits.begin(&d.video_id);
+                    self.backend.request(Req::SaveCustomLyrics { video_id: d.video_id.clone(), lyrics, edit });
+                    return true;
+                }
                 Err(msg) => d.import_error = Some(msg),
             }
         }
@@ -534,7 +552,8 @@ impl App {
             }
         });
         if let Some(lyrics) = chosen {
-            self.backend.request(Req::SaveCustomLyrics { video_id: d.video_id.clone(), lyrics });
+            let edit = self.lyric_edits.begin(&d.video_id);
+            self.backend.request(Req::SaveCustomLyrics { video_id: d.video_id.clone(), lyrics, edit });
             return true;
         }
         false
@@ -1532,11 +1551,26 @@ mod tests {
         let bad = temp("bad.lrc", &[0xFF, 0x00, 0xC3, 0x28]);
         assert_eq!(read_import_file(&bad).unwrap_err(), crate::tr!("dialog-lyrics-import-not-utf8"));
 
-        // A file past the limit is refused rather than read.
+        // UTF-16 that isn't whole (an odd byte over, or half a surrogate pair) says so too,
+        // instead of reading as replacement characters.
+        let mut odd = le.clone();
+        odd.push(b'a');
+        assert_eq!(read_import_file(&temp("odd.lrc", &odd)).unwrap_err(), crate::tr!("dialog-lyrics-import-not-utf8"));
+        let lone = [0xFF, 0xFE, 0x00, 0xD8, b'a', 0x00];
+        assert_eq!(read_import_file(&temp("lone.lrc", &lone)).unwrap_err(), crate::tr!("dialog-lyrics-import-not-utf8"));
+
+        // A file past the limit is refused, and one right at it is read.
         let big = temp("big.lrc", &vec![b'a'; IMPORT_LIMIT as usize + 1]);
         assert!(read_import_file(&big).unwrap_err().contains("2 MB"));
+        let full = temp("full.lrc", &vec![b'a'; IMPORT_LIMIT as usize]);
+        assert_eq!(read_import_file(&full).unwrap().len(), IMPORT_LIMIT as usize);
 
-        for p in [utf8, bom, bad, big] {
+        // Parsed with the file: one with no usable lines says so.
+        let blank = temp("blank.lrc", b" \n\t\n");
+        assert_eq!(super::import_lyrics(&blank, 60_000).unwrap_err(), crate::tr!("dialog-lyrics-import-empty"));
+        assert_eq!(super::import_lyrics(&utf8, 60_000).unwrap().lines.len(), 2);
+
+        for p in [utf8, bom, bad, big, full, blank, temp("odd.lrc", b""), temp("lone.lrc", b"")] {
             let _ = std::fs::remove_file(p);
         }
     }

@@ -118,10 +118,12 @@ impl DiskCache {
         Ok(())
     }
 
-    /// Remove any saved custom lyrics for `video_id`.
-    pub fn clear_custom(&self, video_id: &str) {
-        if let Some(path) = self.custom_file(video_id) {
-            let _ = std::fs::remove_file(&path);
+    /// Remove any saved custom lyrics for `video_id`. None saved counts as removed.
+    pub fn clear_custom(&self, video_id: &str) -> std::io::Result<()> {
+        let Some(path) = self.custom_file(video_id) else { return Ok(()) };
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
         }
     }
 
@@ -389,8 +391,10 @@ mod tests {
         assert!(c.save_custom("../escape", &set("bad")).is_err());
         assert!(!c.has_custom("../escape"));
 
-        c.clear_custom("track_1");
+        c.clear_custom("track_1").unwrap();
         assert!(!c.has_custom("track_1"));
+        // Clearing again (nothing saved) is not an error.
+        c.clear_custom("track_1").unwrap();
         assert!(c.load_custom("track_1").is_none());
         let _ = std::fs::remove_dir_all(c.dir.parent().unwrap());
     }

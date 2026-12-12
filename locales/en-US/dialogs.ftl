@@ -72,6 +72,8 @@ dialog-lyrics-import-empty = That file doesn't contain any usable lyrics.
 dialog-lyrics-import-failed = Couldn't read file: { $error }
 dialog-lyrics-import-too-large = That file is too large for lyrics (over { $limit } MB).
 dialog-lyrics-import-not-utf8 = That file isn't UTF-8 or UTF-16 text, so it can't be read as lyrics.
+dialog-lyrics-search-failed = Couldn't reach the lyrics services. Check your connection and try again.
+dialog-lyrics-file-filter = Lyrics
 lyrics-source-local-file = Local file
 dialog-lyrics-lines =
     { $count ->

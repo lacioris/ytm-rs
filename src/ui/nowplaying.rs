@@ -2568,7 +2568,10 @@ fn lyric_options(app: &mut App, ui: &mut Ui) {
         app.extras_asked = None;
         app.lyrics_extras_gen += 1;
         app.lyric_view.reset();
-        app.backend.request(crate::backend::Req::ClearCustomLyrics { track });
+        // Its answer is the song's lyrics: not asked for again meanwhile.
+        app.lyrics_ask.asked_elsewhere(&track.id, std::time::Instant::now());
+        let edit = app.lyric_edits.begin(&track.id);
+        app.backend.request(crate::backend::Req::ClearCustomLyrics { track, edit });
     }
 }
 

@@ -959,6 +959,8 @@ pub struct App {
     lyrics_custom: bool,
     /// Monotonic counter for matching manual lyrics search responses.
     manual_lyrics_gen: u64,
+    /// Custom-lyrics saves and resets per song, so a late answer doesn't undo a newer one.
+    lyric_edits: lyrics_ask::LyricEdits,
     /// Romanization/translation for one source's lines: (video ID, source key, language, extras).
     lyrics_extras: Option<(String, String, String, crate::translate::Extras)>,
     /// The extras last asked for, so each is requested once.
@@ -1531,6 +1533,7 @@ impl App {
             lyrics: None,
             lyrics_custom: false,
             manual_lyrics_gen: 0,
+            lyric_edits: lyrics_ask::LyricEdits::default(),
             lyrics_extras: None,
             extras_asked: None,
             lyrics_extras_gen: 0,
@@ -2062,7 +2065,8 @@ impl App {
             Some(s) => format!("{}:{:02}", s / 60, s % 60),
             None => String::new(),
         };
-        let track_duration_ms = secs.map_or(0, |s| (s as i32).saturating_mul(1000));
+        // A day at most: no song is longer, and it keeps the milliseconds in range.
+        let track_duration_ms = secs.map_or(0, |s| s.min(86_400) as i32 * 1000);
         self.dialog = Some(Dialog::ManualLyrics(dialogs::ManualLyrics {
             video_id: track.id.clone(),
             title: track.title.clone(),
